@@ -10,15 +10,587 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find project folder
-        id: find
+      - name: Create project files
         run: |
-          f=$(find . -name settings.gradle -not -path './.git/*' | head -n1)
-          if [ -z "$f" ]; then
-            echo "settings.gradle not found. Upload the unzipped project files (not the zip)."
-            exit 1
-          fi
-          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+          mkdir -p mod/src/main/java/com/example/aichat mod/src/main/resources
+          cat > mod/settings.gradle <<'AICHAT_EOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          AICHAT_EOF
+          cat > mod/gradle.properties <<'AICHAT_EOF'
+          org.gradle.jvmargs=-Xmx1G
+          org.gradle.parallel=true
+
+          minecraft_version=1.21.11
+          yarn_mappings=1.21.11+build.4
+          loader_version=0.18.4
+          loom_version=1.14-SNAPSHOT
+          fabric_api_version=0.141.1+1.21.11
+
+          mod_version=1.0.0
+          maven_group=com.example.aichat
+          archives_base_name=aichat
+          AICHAT_EOF
+          cat > mod/build.gradle <<'AICHAT_EOF'
+          plugins {
+              id 'fabric-loom' version "${loom_version}"
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": inputs.properties.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 21
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          AICHAT_EOF
+          cat > mod/src/main/resources/fabric.mod.json <<'AICHAT_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "aichat",
+            "version": "${version}",
+            "name": "AI Chat",
+            "description": "Ask an AI model from Minecraft chat. Set API key and model with /ai commands.",
+            "authors": ["You"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.example.aichat.AiChatClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "~1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          AICHAT_EOF
+          cat > mod/src/main/java/com/example/aichat/AiConfig.java <<'AICHAT_EOF'
+          package com.example.aichat;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.io.Reader;
+          import java.io.Writer;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public final class AiConfig {
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static AiConfig instance = new AiConfig();
+
+              public String provider = "openai"; // "openai" (любой OpenAI-совместимый) или "anthropic"
+              public boolean enabled = true; // true = каждое сообщение в чате уходит к ИИ
+              public String apiKey = "";
+              public String model = "gpt-4o-mini";
+              public String baseUrl = "https://api.openai.com/v1";
+              public String systemPrompt = "You are a helpful assistant inside Minecraft chat. "
+                      + "Answer briefly (1-3 sentences), in the language of the user, plain text without markdown.";
+              public int maxTokens = 512; // нужен для Anthropic
+
+              public static AiConfig get() {
+                  return instance;
+              }
+
+              public boolean isAnthropic() {
+                  return "anthropic".equalsIgnoreCase(provider);
+              }
+
+              private static Path path() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("aichat.json");
+              }
+
+              public static synchronized void load() {
+                  Path p = path();
+                  if (Files.exists(p)) {
+                      try (Reader r = Files.newBufferedReader(p)) {
+                          AiConfig c = GSON.fromJson(r, AiConfig.class);
+                          if (c != null) instance = c;
+                      } catch (Exception e) {
+                          AiChatClient.LOGGER.error("Не удалось прочитать конфиг", e);
+                      }
+                  } else {
+                      save();
+                  }
+              }
+
+              public static synchronized void save() {
+                  try (Writer w = Files.newBufferedWriter(path())) {
+                      GSON.toJson(instance, w);
+                  } catch (Exception e) {
+                      AiChatClient.LOGGER.error("Не удалось сохранить конфиг", e);
+                  }
+              }
+          }
+          AICHAT_EOF
+          cat > mod/src/main/java/com/example/aichat/AiClient.java <<'AICHAT_EOF'
+          package com.example.aichat;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+
+          import java.net.URI;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpRequest.BodyPublishers;
+          import java.net.http.HttpResponse;
+          import java.net.http.HttpResponse.BodyHandlers;
+          import java.nio.charset.StandardCharsets;
+          import java.time.Duration;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.concurrent.CompletableFuture;
+
+          public final class AiClient {
+              private static final HttpClient HTTP = HttpClient.newBuilder()
+                      .connectTimeout(Duration.ofSeconds(15))
+                      .build();
+
+              private static final int MAX_HISTORY = 12;
+              private static final List<String[]> HISTORY = new ArrayList<>(); // {role, text}
+              private static volatile List<String> cachedModels = new ArrayList<>();
+
+              private AiClient() {}
+
+              public static void clearHistory() {
+                  synchronized (HISTORY) {
+                      HISTORY.clear();
+                  }
+              }
+
+              public static void clearModelCache() {
+                  cachedModels = new ArrayList<>();
+              }
+
+              public static List<String> suggestedModels() {
+                  List<String> list = new ArrayList<>(cachedModels);
+                  if (list.isEmpty()) {
+                      if (AiConfig.get().isAnthropic()) {
+                          list.add("claude-haiku-4-5");
+                          list.add("claude-sonnet-4-5");
+                      } else {
+                          list.add("gpt-4o-mini");
+                          list.add("gpt-4o");
+                      }
+                  }
+                  return list;
+              }
+
+              private static String trimSlash(String s) {
+                  while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+                  return s;
+              }
+
+              private static HttpRequest.Builder request(String path) {
+                  AiConfig c = AiConfig.get();
+                  HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(trimSlash(c.baseUrl) + path))
+                          .timeout(Duration.ofSeconds(60));
+                  if (c.isAnthropic()) {
+                      b.header("x-api-key", c.apiKey);
+                      b.header("anthropic-version", "2023-06-01");
+                  } else {
+                      b.header("Authorization", "Bearer " + c.apiKey);
+                  }
+                  return b;
+              }
+
+              private static JsonObject msg(String role, String text) {
+                  JsonObject o = new JsonObject();
+                  o.addProperty("role", role);
+                  o.addProperty("content", text);
+                  return o;
+              }
+
+              private static String str(JsonObject o, String key) {
+                  return o != null && o.has(key) && !o.get(key).isJsonNull() ? o.get(key).getAsString() : "";
+              }
+
+              private static JsonObject parse(HttpResponse<String> resp) {
+                  String body = resp.body();
+                  JsonObject json = null;
+                  try {
+                      JsonElement el = JsonParser.parseString(body);
+                      if (el.isJsonObject()) json = el.getAsJsonObject();
+                  } catch (Exception ignored) {
+                  }
+                  if (resp.statusCode() / 100 != 2) {
+                      String err = body;
+                      if (json != null && json.has("error")) {
+                          JsonElement e = json.get("error");
+                          err = e.isJsonObject() ? str(e.getAsJsonObject(), "message") : e.getAsString();
+                      }
+                      if (err.length() > 300) err = err.substring(0, 300) + "...";
+                      throw new RuntimeException("HTTP " + resp.statusCode() + ": " + err);
+                  }
+                  if (json == null) throw new RuntimeException("Некорректный ответ сервера");
+                  return json;
+              }
+
+              public static CompletableFuture<String> ask(String question) {
+                  try {
+                      AiConfig c = AiConfig.get();
+                      if (c.apiKey == null || c.apiKey.isBlank()) {
+                          return CompletableFuture.failedFuture(
+                                  new IllegalStateException("API-ключ не задан. Напиши: /ai key <ключ>"));
+                      }
+
+                      JsonArray messages = new JsonArray();
+                      synchronized (HISTORY) {
+                          for (String[] m : HISTORY) messages.add(msg(m[0], m[1]));
+                      }
+                      messages.add(msg("user", question));
+
+                      JsonObject body = new JsonObject();
+                      body.addProperty("model", c.model);
+                      if (c.isAnthropic()) {
+                          body.addProperty("max_tokens", c.maxTokens);
+                          body.addProperty("system", c.systemPrompt);
+                          body.add("messages", messages);
+                      } else {
+                          JsonArray all = new JsonArray();
+                          all.add(msg("system", c.systemPrompt));
+                          all.addAll(messages);
+                          body.add("messages", all);
+                      }
+
+                      HttpRequest req = request(c.isAnthropic() ? "/messages" : "/chat/completions")
+                              .header("Content-Type", "application/json")
+                              .POST(BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
+                              .build();
+
+                      return HTTP.sendAsync(req, BodyHandlers.ofString(StandardCharsets.UTF_8)).thenApply(resp -> {
+                          JsonObject json = parse(resp);
+                          String answer;
+                          if (c.isAnthropic()) {
+                              StringBuilder sb = new StringBuilder();
+                              JsonArray content = json.getAsJsonArray("content");
+                              if (content != null) {
+                                  for (JsonElement e : content) {
+                                      JsonObject o = e.getAsJsonObject();
+                                      if ("text".equals(str(o, "type"))) sb.append(str(o, "text"));
+                                  }
+                              }
+                              answer = sb.toString();
+                          } else {
+                              JsonObject message = json.getAsJsonArray("choices").get(0).getAsJsonObject()
+                                      .getAsJsonObject("message");
+                              answer = str(message, "content");
+                          }
+                          answer = answer.replace("**", "").trim();
+                          if (answer.isEmpty()) answer = "(пустой ответ)";
+
+                          synchronized (HISTORY) {
+                              HISTORY.add(new String[]{"user", question});
+                              HISTORY.add(new String[]{"assistant", answer});
+                              while (HISTORY.size() > MAX_HISTORY) HISTORY.remove(0);
+                          }
+                          return answer;
+                      });
+                  } catch (Exception e) {
+                      return CompletableFuture.failedFuture(e);
+                  }
+              }
+
+              public static CompletableFuture<List<String>> listModels() {
+                  try {
+                      AiConfig c = AiConfig.get();
+                      if (c.apiKey == null || c.apiKey.isBlank()) {
+                          return CompletableFuture.failedFuture(
+                                  new IllegalStateException("API-ключ не задан. Напиши: /ai key <ключ>"));
+                      }
+                      HttpRequest req = request(c.isAnthropic() ? "/models?limit=100" : "/models").GET().build();
+                      return HTTP.sendAsync(req, BodyHandlers.ofString(StandardCharsets.UTF_8)).thenApply(resp -> {
+                          JsonObject json = parse(resp);
+                          List<String> ids = new ArrayList<>();
+                          JsonArray data = json.getAsJsonArray("data");
+                          if (data != null) {
+                              for (JsonElement e : data) ids.add(str(e.getAsJsonObject(), "id"));
+                          }
+                          ids.sort(String::compareTo);
+                          cachedModels = ids;
+                          return ids;
+                      });
+                  } catch (Exception e) {
+                      return CompletableFuture.failedFuture(e);
+                  }
+              }
+          }
+          AICHAT_EOF
+          cat > mod/src/main/java/com/example/aichat/AiChatClient.java <<'AICHAT_EOF'
+          package com.example.aichat;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
+          import net.fabricmc.fabric.api.client.screen.v1.Screens;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.screen.ChatScreen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Formatting;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          public class AiChatClient implements ClientModInitializer {
+              public static final Logger LOGGER = LoggerFactory.getLogger("aichat");
+
+              @Override
+              public void onInitializeClient() {
+                  AiConfig.load();
+
+                  // Две кнопки в правом верхнем углу экрана чата
+                  ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
+                      if (screen instanceof ChatScreen) {
+                          ButtonWidget toggle = ButtonWidget.builder(toggleText(), b -> {
+                                      AiConfig c = AiConfig.get();
+                                      c.enabled = !c.enabled;
+                                      AiConfig.save();
+                                      b.setMessage(toggleText());
+                                  })
+                                  .dimensions(scaledWidth - 124, 4, 120, 20)
+                                  .build();
+                          ButtonWidget settings = ButtonWidget.builder(Text.literal("Настройки AI"),
+                                          b -> client.setScreen(new AiSettingsScreen(screen)))
+                                  .dimensions(scaledWidth - 124, 28, 120, 20)
+                                  .build();
+                          Screens.getButtons(screen).add(toggle);
+                          Screens.getButtons(screen).add(settings);
+                      }
+                  });
+
+                  // Любое сообщение в чате уходит к ИИ (пока включено)
+                  ClientSendMessageEvents.ALLOW_CHAT.register(message -> {
+                      AiConfig c = AiConfig.get();
+                      if (!c.enabled) return true;
+
+                      String q = message.trim();
+                      if (q.isEmpty()) return false;
+
+                      print(Text.literal("Ты: " + q).formatted(Formatting.GRAY));
+                      if (c.apiKey == null || c.apiKey.isBlank()) {
+                          info("Сначала впиши API-ключ: открой чат и нажми «Настройки AI».");
+                          return false;
+                      }
+                      ask(q);
+                      return false;
+                  });
+              }
+
+              private static Text toggleText() {
+                  return Text.literal(AiConfig.get().enabled ? "AI: ВКЛ" : "AI: ВЫКЛ (обычный чат)");
+              }
+
+              private static void ask(String question) {
+                  AiClient.ask(question).whenComplete((answer, err) -> {
+                      if (err != null) {
+                          Throwable t = err.getCause() != null ? err.getCause() : err;
+                          print(Text.literal("[AI] Ошибка: " + t.getMessage()).formatted(Formatting.RED));
+                      } else {
+                          for (String line : answer.split("\n")) {
+                              if (!line.isBlank()) {
+                                  print(Text.literal("[AI] ").formatted(Formatting.AQUA)
+                                          .append(Text.literal(line).formatted(Formatting.WHITE)));
+                              }
+                          }
+                      }
+                  });
+              }
+
+              private static void info(String s) {
+                  print(Text.literal("[AI] ").formatted(Formatting.AQUA)
+                          .append(Text.literal(s).formatted(Formatting.YELLOW)));
+              }
+
+              private static void print(Text text) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  mc.execute(() -> mc.inGameHud.getChatHud().addMessage(text));
+              }
+          }
+          AICHAT_EOF
+          cat > mod/src/main/java/com/example/aichat/AiSettingsScreen.java <<'AICHAT_EOF'
+          package com.example.aichat;
+
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+
+          import java.util.List;
+
+          public class AiSettingsScreen extends Screen {
+              private static final int W = 240;
+
+              private final Screen parent;
+              private TextFieldWidget keyField;
+              private TextFieldWidget modelField;
+              private TextFieldWidget urlField;
+              private ButtonWidget providerButton;
+              private ButtonWidget enabledButton;
+
+              private String provider;
+              private boolean enabled;
+              private String status = "";
+
+              private int x;
+              private int y0;
+
+              public AiSettingsScreen(Screen parent) {
+                  super(Text.literal("AI Chat — настройки"));
+                  this.parent = parent;
+              }
+
+              @Override
+              protected void init() {
+                  AiConfig c = AiConfig.get();
+                  provider = c.provider;
+                  enabled = c.enabled;
+
+                  x = width / 2 - W / 2;
+                  y0 = Math.max(26, height / 2 - 112);
+
+                  providerButton = addDrawableChild(ButtonWidget.builder(providerText(), b -> {
+                      provider = "anthropic".equals(provider) ? "openai" : "anthropic";
+                      boolean a = "anthropic".equals(provider);
+                      urlField.setText(a ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1");
+                      modelField.setText(a ? "claude-haiku-4-5" : "gpt-4o-mini");
+                      AiClient.clearModelCache();
+                      b.setMessage(providerText());
+                  }).dimensions(x, y0, W, 20).build());
+
+                  keyField = new TextFieldWidget(textRenderer, x, y0 + 40, W, 20, Text.literal("API key"));
+                  keyField.setMaxLength(500);
+                  keyField.setText(c.apiKey == null ? "" : c.apiKey);
+                  addDrawableChild(keyField);
+
+                  modelField = new TextFieldWidget(textRenderer, x, y0 + 78, W - 44, 20, Text.literal("Model"));
+                  modelField.setMaxLength(200);
+                  modelField.setText(c.model == null ? "" : c.model);
+                  addDrawableChild(modelField);
+
+                  addDrawableChild(ButtonWidget.builder(Text.literal("<"), b -> cycleModel(-1))
+                          .dimensions(x + W - 42, y0 + 78, 20, 20).build());
+                  addDrawableChild(ButtonWidget.builder(Text.literal(">"), b -> cycleModel(1))
+                          .dimensions(x + W - 20, y0 + 78, 20, 20).build());
+
+                  addDrawableChild(ButtonWidget.builder(Text.literal("Загрузить список моделей с API"), b -> loadModels())
+                          .dimensions(x, y0 + 102, W, 20).build());
+
+                  urlField = new TextFieldWidget(textRenderer, x, y0 + 142, W, 20, Text.literal("URL"));
+                  urlField.setMaxLength(300);
+                  urlField.setText(c.baseUrl == null ? "" : c.baseUrl);
+                  addDrawableChild(urlField);
+
+                  enabledButton = addDrawableChild(ButtonWidget.builder(enabledText(), b -> {
+                      enabled = !enabled;
+                      b.setMessage(enabledText());
+                  }).dimensions(x, y0 + 170, W, 20).build());
+
+                  addDrawableChild(ButtonWidget.builder(Text.literal("Сохранить"), b -> {
+                      apply();
+                      close();
+                  }).dimensions(x, y0 + 198, W / 2 - 2, 20).build());
+
+                  addDrawableChild(ButtonWidget.builder(Text.literal("Отмена"), b -> close())
+                          .dimensions(x + W / 2 + 2, y0 + 198, W / 2 - 2, 20).build());
+              }
+
+              private Text providerText() {
+                  return Text.literal("anthropic".equals(provider)
+                          ? "Провайдер: Anthropic (Claude)"
+                          : "Провайдер: OpenAI / совместимые");
+              }
+
+              private Text enabledText() {
+                  return Text.literal(enabled ? "ИИ отвечает на каждое сообщение: ВКЛ" : "ИИ отвечает на каждое сообщение: ВЫКЛ");
+              }
+
+              private void apply() {
+                  AiConfig c = AiConfig.get();
+                  c.provider = provider;
+                  c.apiKey = keyField.getText().trim();
+                  c.model = modelField.getText().trim();
+                  c.baseUrl = urlField.getText().trim();
+                  c.enabled = enabled;
+                  AiConfig.save();
+                  AiClient.clearHistory();
+              }
+
+              private void cycleModel(int dir) {
+                  List<String> list = AiClient.suggestedModels();
+                  if (list.isEmpty()) return;
+                  int idx = list.indexOf(modelField.getText().trim());
+                  int next = idx < 0 ? 0 : Math.floorMod(idx + dir, list.size());
+                  modelField.setText(list.get(next));
+              }
+
+              private void loadModels() {
+                  apply(); // чтобы запрос использовал то, что сейчас введено
+                  status = "Загрузка списка моделей...";
+                  AiClient.listModels().whenComplete((ids, err) -> client.execute(() -> {
+                      if (err != null) {
+                          Throwable t = err.getCause() != null ? err.getCause() : err;
+                          status = "Ошибка: " + t.getMessage();
+                      } else {
+                          status = "Моделей: " + ids.size() + ". Листай кнопками < >";
+                      }
+                  }));
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+                  super.render(ctx, mouseX, mouseY, delta);
+                  ctx.drawCenteredTextWithShadow(textRenderer, title, width / 2, y0 - 16, 0xFFFFFFFF);
+                  ctx.drawTextWithShadow(textRenderer, Text.literal("API-ключ"), x, y0 + 28, 0xFFAAAAAA);
+                  ctx.drawTextWithShadow(textRenderer, Text.literal("Модель"), x, y0 + 66, 0xFFAAAAAA);
+                  ctx.drawTextWithShadow(textRenderer, Text.literal("Base URL"), x, y0 + 130, 0xFFAAAAAA);
+                  if (!status.isEmpty()) {
+                      ctx.drawCenteredTextWithShadow(textRenderer, Text.literal(status), width / 2, y0 + 224, 0xFFFFFF55);
+                  }
+              }
+
+              @Override
+              public void close() {
+                  client.setScreen(parent);
+              }
+          }
+          AICHAT_EOF
 
       - uses: actions/setup-java@v4
         with:
@@ -30,10 +602,10 @@ jobs:
           gradle-version: 9.2.1
 
       - name: Build
-        working-directory: ${{ steps.find.outputs.dir }}
+        working-directory: mod
         run: gradle build --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
           name: aichat-mod
-          path: ${{ steps.find.outputs.dir }}/build/libs/aichat-1.0.0.jar
+          path: mod/build/libs/aichat-1.0.0.jar
